@@ -2170,7 +2170,7 @@
 
       <!-- Tab 7: Change Admin Password -->
       <form id="pane-password" class="tab-pane" hidden>
-        <p class="pane-desc">관리자 모드에 들어갈 때 사용하는 비밀번호를 바꿀 수 있어요. (4자 이상)</p>
+        <p class="pane-desc">관리자 모드에 들어갈 때 사용하는 비밀번호를 바꿀 수 있어요. (6자 이상)</p>
         <div class="scroll-area">
           <div class="copy-section">
             <h3>관리자 비밀번호 설정</h3>
@@ -2184,7 +2184,7 @@
               </p>
               <div class="copy-field">
                 <label for="pw_new">새 비밀번호</label>
-                <input id="pw_new" class="text-input sm" type="password" autocomplete="new-password" placeholder="4자 이상 입력" />
+                <input id="pw_new" class="text-input sm" type="password" autocomplete="new-password" placeholder="6자 이상 입력" />
               </div>
               <div class="copy-field">
                 <label for="pw_confirm">새 비밀번호 확인</label>
@@ -2254,6 +2254,9 @@
     </div>
   </div>
 
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
   <script>
     const STORAGE_KEY = 'stampSignup2026';
     const PASSWORD_KEY = 'stampSignup2026pw';
@@ -2337,9 +2340,18 @@
       isStaff(a) === isStaff(b) && a.grade === b.grade && a.cls === b.cls && a.name === b.name;
     const slotKey = (type, date, time) => `${type}|${date}|${time}`;
 
-    /* ───── 서버 연동 (구글 시트) ───── */
-    // 배포한 Apps Script 웹 앱 URL(…/exec)을 따옴표 안에 붙여 넣으세요.
-    const API_URL = 'https://script.google.com/macros/s/AKfycbzR1UOkQDkfjtPdb5W8IGjD6MmuoQuInVMGR0gNkG_9ZZnj2K4NhJEogXlj6KkST5FL/exec';
+    /* ───── 서버 연동 (Firebase) ───── */
+    // 1) Firebase 콘솔에서 복사한 값으로 아래 중괄호 부분을 바꿔 주세요.
+    const firebaseConfig = {
+      apiKey: 'AIzaSyCHfKw37vUPAga9rKTg9c5dHOY1g1iRCt8',
+      authDomain: 'readengrave.firebaseapp.com',
+      projectId: 'readengrave',
+      appId: '1:380075226878:web:47746e176a6033d90357af',
+    };
+    // 2) Authentication에서 만든 관리자 이메일 (보안 규칙의 이메일과 같아야 합니다)
+    const ADMIN_EMAIL = 'heedenga@wonmook.ms.kr';
+    // 3) (선택) 구글 시트 버전의 데이터를 옮길 때만 기존 /exec 주소
+    const OLD_API_URL = 'https://script.google.com/macros/s/AKfycbzR1UOkQDkfjtPdb5W8IGjD6MmuoQuInVMGR0gNkG_9ZZnj2K4NhJEogXlj6KkST5FL/exec';
 
     // 마지막으로 받은 설정을 기기에 보관해 첫 화면을 바로 보여줍니다.
     const CONFIG_CACHE_KEY = 'stampSignup2026cache';
@@ -2351,6 +2363,7 @@
     }
 
     let remoteConfig = readCachedConfig();
+    const initialCache = JSON.parse(JSON.stringify(remoteConfig));
     let remoteRegs = [];
     let adminPassword = '';
     let saveQueue = Promise.resolve();
@@ -2371,18 +2384,124 @@
       },
     };
 
+    let fs = null;
+    let auth = null;
+    function initFirebase() {
+      if (fs) return;
+      if (!window.firebase) throw new Error('Firebase를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
+      if (!firebaseConfig.projectId || !ADMIN_EMAIL) throw new Error('Firebase 설정값이 아직 입력되지 않았어요.');
+      firebase.initializeApp(firebaseConfig);
+      auth = firebase.auth();
+      fs = firebase.firestore();
+    }
+
+    const configRef = () => fs.collection('config').doc('site');
+    const regRef = (r) => fs.collection('regs').doc(
+      (isStaff(r) ? ['staff', r.name] : ['student', r.grade, r.cls, r.name]).map(encodeURIComponent).join('_'));
+    const nowText = () => new Date().toLocaleString('ko-KR');
+
+    function toMessage(err) {
+      const code = String(err.code || '');
+      if (/wrong-password|invalid-credential|invalid-login|user-not-found/.test(code)) return '비밀번호가 달라요.';
+      if (code.includes('too-many-requests')) return '여러 번 틀렸어요. 잠시 뒤에 다시 시도해 주세요.';
+      if (code.includes('permission-denied')) return '저장이 거절되었어요. 마감 여부를 확인해 주세요.';
+      if (code.includes('requires-recent-login')) return '관리자 창을 닫고 다시 로그인한 뒤 변경해 주세요.';
+      if (code) return `서버에 연결하지 못했어요. (${code})`;
+      return err.message;
+    }
+
     async function api(action, data = {}) {
-      if (!API_URL) throw new Error('서버 주소(API_URL)가 설정되지 않았어요.');
-      let json;
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('응답이 늦어요. 저장되었는지 조회로 확인해 주세요.')), 20000);
+      });
       try {
-        // 헤더를 지정하지 않아야 CORS 사전 요청 없이 전송됩니다.
-        const res = await fetch(API_URL, { method: 'POST', body: JSON.stringify({ action, ...data }) });
-        json = await res.json();
-      } catch {
-        throw new Error('서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.');
+        initFirebase();
+        return await Promise.race([handle(action, data), timeout]);
+      } catch (err) {
+        throw new Error(toMessage(err));
+      } finally {
+        clearTimeout(timer);
       }
-      if (!json.ok) throw new Error(json.error || '요청을 처리하지 못했어요.');
-      return json;
+    }
+
+    async function readConfig() {
+      const snap = await configRef().get();
+      return snap.exists ? snap.data() : {};
+    }
+
+    async function adminData() {
+      const [config, snap] = await Promise.all([readConfig(), fs.collection('regs').get()]);
+      return { config, registrations: snap.docs.map((d) => d.data()) };
+    }
+
+    async function handle(action, data) {
+      if (action === 'config') return { config: await readConfig() };
+      if (action === 'lookup') {
+        const snap = await regRef(data.query).get();
+        return { found: snap.exists ? snap.data() : null };
+      }
+      if (action === 'register') {
+        const { reg, overwrite } = data;
+        const ref = regRef(reg);
+        return fs.runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          const cfg = await tx.get(configRef());
+          const closed = (cfg.exists && cfg.data()[CLOSED_SLOTS_KEY]) || [];
+          if (closed.includes(slotKey(reg.type, reg.date, reg.time))) throw new Error('마감된 시간이에요. 다른 시간을 골라 주세요.');
+          if (snap.exists) {
+            const old = snap.data();
+            if (old.attended) throw new Error('이미 참여 확인된 신청이 있어요. 사서 선생님께 알려 주세요.');
+            if (!overwrite) return { existing: { date: old.date, time: old.time } };
+            tx.update(ref, { date: reg.date, time: reg.time, at: nowText() });
+          } else {
+            tx.set(ref, { ...reg, at: nowText(), attended: '', attendedTs: 0 });
+          }
+          return { saved: true };
+        });
+      }
+      if (action === 'checkin') {
+        const ref = regRef(data.query);
+        return fs.runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) throw new Error('신청 내역이 없어요. 입력한 내용을 확인해 주세요.');
+          const found = snap.data();
+          if (found.attended) throw new Error(`이미 참여 확인이 되었어요. (${found.attended})`);
+          const change = { attended: nowText(), attendedTs: Date.now() };
+          tx.update(ref, change);
+          return { found: { ...found, ...change } };
+        });
+      }
+
+      // 아래는 관리자 전용 (보안 규칙에서 한 번 더 확인합니다)
+      if (action === 'adminLoad') {
+        await auth.setPersistence(firebase.auth.Auth.Persistence.NONE);
+        await auth.signInWithEmailAndPassword(ADMIN_EMAIL, data.password);
+        return adminData();
+      }
+      if (action === 'saveConfig') {
+        await configRef().set({ [data.key]: data.value }, { mergeFields: [data.key] });
+        return {};
+      }
+      if (action === 'setAttend') {
+        await regRef(data.target).update({ attended: data.attended ? nowText() : '', attendedTs: data.attended ? Date.now() : 0 });
+      } else if (action === 'updateReg') {
+        await regRef(data.target).update({ date: data.date, time: data.time });
+      } else if (action === 'deleteReg') {
+        await regRef(data.target).delete();
+      } else if (action === 'clearAll') {
+        const snap = await fs.collection('regs').get();
+        await Promise.all(snap.docs.map((d) => d.ref.delete()));
+      } else if (action === 'import') {
+        if (Object.keys(data.config).length) await configRef().set(data.config, { merge: true });
+        await Promise.all(data.registrations.map((r) => regRef(r).set({
+          type: r.type, grade: String(r.grade || ''), cls: String(r.cls || ''), name: r.name,
+          date: r.date, time: r.time, at: r.at || '', attended: r.attended || '', attendedTs: Number(r.attendedTs) || 0,
+        })));
+      } else if (action === 'changePassword') {
+        await auth.currentUser.updatePassword(data.newPassword);
+      }
+      return adminData();
     }
 
     async function adminApi(action, data = {}) {
@@ -3479,7 +3598,7 @@
       const val = $('loginPwInput').value;
       withBusy($('loginForm'), 'loginMsg', async () => {
         const json = await api('adminLoad', { password: val });
-        if ($('loginOverlay').hidden) return;
+        if ($('loginOverlay').hidden) { auth.signOut(); return; }
         adminPassword = val;
         remoteConfig = json.config;
         remoteRegs = json.registrations;
@@ -3492,24 +3611,38 @@
       });
     };
 
-    // 서버가 비어 있고 이 기기에 예전 데이터가 있으면 한 번 옮깁니다.
-    function offerImport() {
+    // Firebase가 비어 있으면 예전 데이터를 한 번 옮깁니다.
+    async function offerImport() {
       if (Object.keys(remoteConfig).length || remoteRegs.length) return;
-      const read = (key) => {
-        try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
-      };
+      const keys = [DATES_KEY, CLOSED_SLOTS_KEY, STUDENT_TIMES_KEY, STAFF_TIMES_KEY, SITE_COPY_KEY];
+      let source = readCachedOld();
+      if (OLD_API_URL) {
+        try {
+          const res = await fetch(OLD_API_URL, { method: 'POST', body: JSON.stringify({ action: 'adminLoad', password: adminPassword }) });
+          const json = await res.json();
+          if (!json.ok) throw new Error(json.error);
+          source = json;
+        } catch (err) {
+          alertUser(`구글 시트 데이터를 가져오지 못했어요. ${err.message}`);
+          return;
+        }
+      }
       const config = {};
-      [DATES_KEY, CLOSED_SLOTS_KEY, STUDENT_TIMES_KEY, STAFF_TIMES_KEY, SITE_COPY_KEY].forEach((key) => {
-        const value = read(key);
-        if (value) config[key] = value;
-      });
-      const registrations = read(STORAGE_KEY) || [];
-      if (!Object.keys(config).length && !registrations.length) return;
+      keys.forEach((key) => { if (source.config[key] != null) config[key] = source.config[key]; });
+      const registrations = source.registrations;
+      if (!adminPassword || (!Object.keys(config).length && !registrations.length)) return;
       openConfirm({
-        message: `이 기기에 저장된 기존 설정과 신청 ${registrations.length}건을 구글 시트로 옮길까요?`,
+        message: `기존 설정과 신청 ${registrations.length}건을 Firebase로 옮길까요?`,
         confirmLabel: '옮기기',
         onConfirm: () => runAdmin('import', { config, registrations }),
       });
+    }
+
+    function readCachedOld() {
+      const read = (key) => {
+        try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+      };
+      return { config: initialCache, registrations: read(STORAGE_KEY) || [] };
     }
 
     async function runAdmin(action, data) {
@@ -3529,7 +3662,7 @@
       $('adminOverlay').hidden = true;
       adminPassword = '';
       remoteRegs = [];
-      saveQueue.then(refreshConfig).catch(() => {});
+      saveQueue.then(() => auth.signOut()).then(refreshConfig).catch(() => {});
     }
 
     /* Admin Modal */
@@ -4538,8 +4671,8 @@
         $('pwSavedNotice').hidden = true;
         return;
       }
-      if (newPw.length < 4) {
-        $('pwMsg').textContent = '새 비밀번호는 4자 이상 입력해 주세요.';
+      if (newPw.length < 6) {
+        $('pwMsg').textContent = '새 비밀번호는 6자 이상 입력해 주세요.';
         $('pwSavedNotice').hidden = true;
         return;
       }
@@ -4697,9 +4830,17 @@
     switchView('home');
     resetIdleTimer();
     refreshConfig().catch((err) => alertUser(err.message));
-    setInterval(() => {
-      if (state.view === 'home') refreshConfig().catch(() => {});
-    }, 60000);
+    // 설정이 바뀌면 다른 기기에도 바로 반영합니다.
+    try {
+      initFirebase();
+      configRef().onSnapshot((snap) => {
+        if (adminPassword || pendingSaves || !snap.exists) return;
+        remoteConfig = snap.data();
+        cacheRemoteConfig();
+        renderSiteCopyAndHome();
+        if (state.view === 'reg' && !openDropdownRoot && document.activeElement?.id !== 'regNameInput') renderRegForm();
+      }, () => {});
+    } catch {}
   </script>
 </body>
 </html>
