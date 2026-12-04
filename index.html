@@ -3203,7 +3203,14 @@
       };
 
       const send = (overwrite) => withBusy($('regFormView'), 'regMsg', async () => {
-        const res = await api('register', { reg, overwrite });
+        openPendingStamp(reg.name);
+        let res;
+        try {
+          res = await api('register', { reg, overwrite });
+        } finally {
+          closeStampModal();
+          resetStampButton();
+        }
         $('regMsg').textContent = '';
         if (res.existing) {
           openConfirm({
@@ -3415,6 +3422,19 @@
         if (sec <= 0) closeStampModal();
         else $('stampSec').textContent = String(sec);
       }, 1000);
+    }
+
+    // 서버 응답을 기다리는 동안 도장 화면을 먼저 보여줍니다.
+    const STAMP_BUTTON_HTML = $('stampCloseBtn').innerHTML;
+    function openPendingStamp(name) {
+      openStampModal({ name, label: '접수 중', line1: '신청을 저장하고 있어요.', line2: '화면을 닫지 말고 잠시만 기다려 주세요.' });
+      clearInterval(state.stampTimer);
+      $('stampCloseBtn').disabled = true;
+      $('stampCloseBtn').textContent = '저장 중…';
+    }
+    function resetStampButton() {
+      $('stampCloseBtn').disabled = false;
+      $('stampCloseBtn').innerHTML = STAMP_BUTTON_HTML;
     }
 
     function closeStampModal() {
